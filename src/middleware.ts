@@ -17,6 +17,7 @@ const PUBLIC_PATHS = new Set([
 ]);
 
 const INTERNAL_SERVICE_PATHS = new Set([
+  "/api/admin/wb/orders/sync",
   "/api/ozon/sync-orders",
   "/api/ozon/sync-finance",
   "/api/ozon/sync-prices",

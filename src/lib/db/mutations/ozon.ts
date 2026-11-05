@@ -33,6 +33,14 @@ import {
 } from "@/lib/marking/repositories/shipping";
 
 type Checkpoint = (name: string) => void;
+type Marketplace = "ozon" | "wb";
+
+// SQL identifiers come exclusively from this internal allow-list, never from RPC input.
+function orderTables(marketplace: Marketplace) {
+  return marketplace === "wb"
+    ? { orders: "merch_wb_orders", items: "merch_wb_order_items", label: "WB" }
+    : { orders: "merch_ozon_orders", items: "merch_ozon_order_items", label: "Ozon" };
+}
 
 type OzonOrderRow = {
   id: string;
@@ -70,26 +78,27 @@ export async function ozonMutation(
   args: unknown[],
   checkpoint: Checkpoint,
   context: ServerMutationContext,
+  marketplace: Marketplace = "ozon",
 ): Promise<MutationOutcome<unknown>> {
   switch (action) {
     case "shipOzonOrder": {
       const orderId = uuidValue(args[0], "orderId");
       const preferredWarehouseId = args[1] == null ? null : uuidValue(args[1], "preferredWarehouseId");
       const result = await shipOzonOrderInternal(
-        query, orderId, preferredWarehouseId, checkpoint, context,
+        query, orderId, preferredWarehouseId, checkpoint, context, marketplace,
       );
-      return { data: null, audit: ozonAudit(result) };
+      return { data: null, audit: ozonAudit(result, marketplace) };
     }
     case "unshipOzonOrder": {
-      const result = await unshipOzonOrderInternal(query, uuidValue(args[0], "orderId"), checkpoint);
-      return { data: null, audit: ozonAudit(result) };
+      const result = await unshipOzonOrderInternal(query, uuidValue(args[0], "orderId"), checkpoint, marketplace);
+      return { data: null, audit: ozonAudit(result, marketplace) };
     }
     case "createWorkshopOrderFromOzon":
-      return createWorkshopOrderFromOzon(query, args[0], checkpoint);
+      return createWorkshopOrderFromOzon(query, args[0], checkpoint, marketplace);
     case "fulfillOzonViaWorkshop":
-      return fulfillViaWorkshop(query, args[0], checkpoint, context);
+      return fulfillViaWorkshop(query, args[0], checkpoint, context, marketplace);
     case "fulfillOzonViaProduction":
-      return fulfillViaProduction(query, args[0], checkpoint, context);
+      return fulfillViaProduction(query, args[0], checkpoint, context, marketplace);
     default:
       conflict("unsupported_mutation", `Server mutation ${action} не реализована.`);
   }
@@ -101,16 +110,18 @@ export async function shipOzonOrderInternal(
   preferredWarehouseId: string | null,
   checkpoint: Checkpoint,
   context: ServerMutationContext,
+  marketplace: Marketplace = "ozon",
 ) {
-  const { order, items } = await loadOrderForUpdate(query, orderId);
+  const tables = orderTables(marketplace);
+  const { order, items } = await loadOrderForUpdate(query, orderId, marketplace);
   assertFbs(order);
-  if (order.shipped_at) conflict("ozon_already_shipped", "Заказ Ozon уже отправлен.");
+  if (order.shipped_at) conflict("ozon_already_shipped", `Заказ ${tables.label} уже отправлен.`);
   if (items.length === 0) conflict("ozon_empty_order", "В заказе Ozon нет позиций.");
   for (const item of items) {
     if (!item.product_id) conflict("ozon_product_unmatched", `Не сопоставлен товар для ${item.offer_id}.`);
   }
 
-  const markingFeatureEnabled = await isAdminFeatureEnabled("chestny_znak", query);
+  const markingFeatureEnabled = marketplace === "ozon" && await isAdminFeatureEnabled("chestny_znak", query);
   const markingConfig = markingFeatureEnabled ? getMarkingRuntimeConfig() : null;
   let markingGate: ShippingGateEvaluation | null = null;
   if (
@@ -206,7 +217,7 @@ export async function shipOzonOrderInternal(
       productId: step.productId,
       fromWarehouseId: step.warehouseId,
       quantity: step.quantity,
-      notes: `Ozon ${order.posting_number}`,
+      notes: `${tables.label} ${order.posting_number}`,
     });
     if (movementId) movementIds.push(movementId);
   }
@@ -216,7 +227,7 @@ export async function shipOzonOrderInternal(
         SELECT item_id, warehouse_id
         FROM jsonb_to_recordset($1::jsonb) AS x(item_id uuid, warehouse_id uuid)
       )
-      UPDATE merch_ozon_order_items item
+      UPDATE ${tables.items} item
       SET shipped_from_warehouse_id = allocation.warehouse_id
       FROM allocation
       WHERE item.id = allocation.item_id
@@ -226,7 +237,7 @@ export async function shipOzonOrderInternal(
   const primaryWarehouseId = plan[0]?.warehouseId ?? preferredWarehouseId;
   await query(
     `
-      UPDATE merch_ozon_orders
+      UPDATE ${tables.orders}
       SET shipped_at = clock_timestamp(), shipped_from_warehouse_id = $2::uuid
       WHERE id = $1::uuid
     `,
@@ -276,8 +287,10 @@ async function unshipOzonOrderInternal(
   query: DatabaseQueryExecutor,
   orderId: string,
   checkpoint: Checkpoint,
+  marketplace: Marketplace = "ozon",
 ) {
-  const { order, items } = await loadOrderForUpdate(query, orderId);
+  const tables = orderTables(marketplace);
+  const { order, items } = await loadOrderForUpdate(query, orderId, marketplace);
   assertFbs(order);
   if (!order.shipped_at) conflict("ozon_not_shipped", "Заказ Ozon не был отправлен.");
   if (order.fulfillment_order_id
@@ -308,13 +321,13 @@ async function unshipOzonOrderInternal(
       productId: item.productId,
       toWarehouseId: item.warehouseId,
       quantity: item.quantity,
-      notes: `Отмена отправки Ozon ${order.posting_number}`,
+      notes: `Отмена отправки ${tables.label} ${order.posting_number}`,
     });
     if (movementId) movementIds.push(movementId);
   }
   await query(
     `
-      UPDATE merch_ozon_order_items
+      UPDATE ${tables.items}
       SET shipped_from_warehouse_id = NULL
       WHERE order_id = $1::uuid
         AND source_active = true
@@ -322,7 +335,7 @@ async function unshipOzonOrderInternal(
     [orderId],
   );
   await query(
-    "UPDATE merch_ozon_orders SET shipped_at = NULL, shipped_from_warehouse_id = NULL WHERE id = $1::uuid",
+    `UPDATE ${tables.orders} SET shipped_at = NULL, shipped_from_warehouse_id = NULL WHERE id = $1::uuid`,
     [orderId],
   );
   checkpoint("after_order");
@@ -339,13 +352,16 @@ async function createWorkshopOrderFromOzon(
   query: DatabaseQueryExecutor,
   raw: unknown,
   checkpoint: Checkpoint,
+  marketplace: Marketplace = "ozon",
 ): Promise<MutationOutcome<string>> {
   const input = objectValue(raw, "ozonWorkshopOrder");
-  const ozonOrderId = uuidValue(input.ozonOrderId, "ozonOrderId");
+  const ozonOrderId = uuidValue(input.ozonOrderId ?? input.orderId, "orderId");
+  const tables = orderTables(marketplace);
   const workshopId = uuidValue(input.workshopId, "workshopId");
   const ownWarehouseId = input.ownWarehouseId == null ? null : uuidValue(input.ownWarehouseId, "ownWarehouseId");
-  const { order, items } = await loadOrderForUpdate(query, ozonOrderId);
+  const { order, items } = await loadOrderForUpdate(query, ozonOrderId, marketplace);
   assertFbs(order);
+  if (order.shipped_at) conflict("order_already_shipped", `Заказ ${tables.label} уже списан со склада.`);
   if (order.workshop_order_id) conflict("ozon_workshop_exists", "Заказ в цех уже создан.");
   const workshopItems: WorkshopOrderItemInput[] = [];
   for (const item of items) {
@@ -358,7 +374,7 @@ async function createWorkshopOrderFromOzon(
       designId: item.design_id,
       decorationTypeId: item.decoration_type_id,
       quantity: item.quantity,
-      notes: `Ozon ${order.posting_number} · ${item.offer_id}`,
+      notes: `${tables.label} ${order.posting_number} · ${item.offer_id}`,
       designVersion: item.design_version,
       hoodieFit: item.hoodie_fit,
       hoodieFabric: item.hoodie_fabric,
@@ -372,18 +388,18 @@ async function createWorkshopOrderFromOzon(
   const workshop = await createWorkshopOrderInternal(query, {
     workshopId,
     ownWarehouseId,
-    notes: `Из заказа Ozon ${order.posting_number}`,
+    notes: `Из заказа ${tables.label} ${order.posting_number}`,
     items: workshopItems,
   }, checkpoint);
   await query(
-    "UPDATE merch_ozon_orders SET workshop_order_id = $2::uuid WHERE id = $1::uuid",
+    `UPDATE ${tables.orders} SET workshop_order_id = $2::uuid WHERE id = $1::uuid`,
     [ozonOrderId, workshop.orderId],
   );
   checkpoint("after_link");
   return {
     data: workshop.orderId,
     audit: {
-      entityType: "ozon_order",
+      entityType: `${marketplace}_order`,
       entityId: ozonOrderId,
       before: { workshopOrderId: null },
       after: { postingNumber: order.posting_number, workshop },
@@ -396,11 +412,12 @@ async function fulfillViaWorkshop(
   raw: unknown,
   checkpoint: Checkpoint,
   context: ServerMutationContext,
+  marketplace: Marketplace = "ozon",
 ): Promise<MutationOutcome<null>> {
   const input = objectValue(raw, "fulfillOzonViaWorkshop");
-  const ozonOrderId = uuidValue(input.ozonOrderId, "ozonOrderId");
+  const ozonOrderId = uuidValue(input.ozonOrderId ?? input.orderId, "orderId");
   const ownWarehouseId = input.ownWarehouseId == null ? null : uuidValue(input.ownWarehouseId, "ownWarehouseId");
-  const { order } = await loadOrderForUpdate(query, ozonOrderId);
+  const { order } = await loadOrderForUpdate(query, ozonOrderId, marketplace);
   assertFbs(order);
   if (order.shipped_at) conflict("ozon_already_shipped", "Заказ Ozon уже отправлен.");
   if (!order.workshop_order_id) conflict("ozon_workshop_missing", "Заказ в цех не привязан.");
@@ -412,12 +429,12 @@ async function fulfillViaWorkshop(
     checkpoint,
   );
   const shipping = await shipOzonOrderInternal(
-    query, ozonOrderId, ownWarehouseId, checkpoint, context,
+    query, ozonOrderId, ownWarehouseId, checkpoint, context, marketplace,
   );
   return {
     data: null,
     audit: {
-      entityType: "ozon_order",
+      entityType: `${marketplace}_order`,
       entityId: ozonOrderId,
       before: { shipped: false, workshopOrderId: order.workshop_order_id },
       after: { workshop: workshopResult.audit.after, shipping: shipping.after },
@@ -430,11 +447,12 @@ async function fulfillViaProduction(
   raw: unknown,
   checkpoint: Checkpoint,
   context: ServerMutationContext,
+  marketplace: Marketplace = "ozon",
 ): Promise<MutationOutcome<null>> {
   const input = objectValue(raw, "fulfillOzonViaProduction");
-  const ozonOrderId = uuidValue(input.ozonOrderId, "ozonOrderId");
+  const ozonOrderId = uuidValue(input.ozonOrderId ?? input.orderId, "orderId");
   const ownWarehouseId = uuidValue(input.ownWarehouseId, "ownWarehouseId");
-  const { order, items } = await loadOrderForUpdate(query, ozonOrderId);
+  const { order, items } = await loadOrderForUpdate(query, ozonOrderId, marketplace);
   assertFbs(order);
   if (order.shipped_at) conflict("ozon_already_shipped", "Заказ Ozon уже отправлен.");
   if (order.workshop_order_id) conflict("ozon_workshop_exists", "Заказ Ozon уже привязан к цеху.");
@@ -476,18 +494,18 @@ async function fulfillViaProduction(
       finishedProductId: productId,
       warehouseId: ownWarehouseId,
       quantity: shortage,
-      notes: `Производство для Ozon ${order.posting_number} · ${requested.item.offer_id}`,
+      notes: `Производство для ${orderTables(marketplace).label} ${order.posting_number} · ${requested.item.offer_id}`,
     }, checkpoint);
     productions.push({ productId, blankProductId, quantity: shortage });
   }
   checkpoint("after_production");
   const shipping = await shipOzonOrderInternal(
-    query, ozonOrderId, ownWarehouseId, checkpoint, context,
+    query, ozonOrderId, ownWarehouseId, checkpoint, context, marketplace,
   );
   return {
     data: null,
     audit: {
-      entityType: "ozon_order",
+      entityType: `${marketplace}_order`,
       entityId: ozonOrderId,
       before: { shipped: false },
       after: { productions, shipping: shipping.after },
@@ -495,20 +513,24 @@ async function fulfillViaProduction(
   };
 }
 
-async function loadOrderForUpdate(query: DatabaseQueryExecutor, orderId: string) {
+async function loadOrderForUpdate(query: DatabaseQueryExecutor, orderId: string, marketplace: Marketplace = "ozon") {
+  const tables = orderTables(marketplace);
   const order = (
     await query<OzonOrderRow>(
       `
-        SELECT id, posting_number, source, status, shipped_at,
-          shipped_from_warehouse_id, workshop_order_id, fulfillment_order_id
-        FROM merch_ozon_orders
+        SELECT id, posting_number, ${marketplace === "wb" ? "'fbs'::text AS source" : "source"}, status, shipped_at,
+          shipped_from_warehouse_id, workshop_order_id, ${marketplace === "wb" ? "NULL::uuid AS fulfillment_order_id" : "fulfillment_order_id"}
+        FROM ${tables.orders}
         WHERE id = $1::uuid
         FOR UPDATE
       `,
       [orderId],
     )
   ).rows[0];
-  if (!order) notFound("Заказ Ozon не найден.");
+  if (!order) notFound(`Заказ ${tables.label} не найден.`);
+  if (marketplace === "wb" && !order.shipped_at && !["awaiting_packaging", "awaiting_deliver"].includes(order.status)) {
+    conflict("wb_order_not_active", "Заказ WB отменён, уже передан площадке или имеет неизвестный статус. Складская обработка заблокирована.");
+  }
   const items = (
     await query<OzonItemRow>(
       `
@@ -527,7 +549,7 @@ async function loadOrderForUpdate(query: DatabaseQueryExecutor, orderId: string)
           product.design_version,
           product.hoodie_fit,
           product.hoodie_fabric
-        FROM merch_ozon_order_items item
+        FROM ${tables.items} item
         LEFT JOIN merch_products product ON product.id = item.product_id
         WHERE item.order_id = $1::uuid
           AND item.source_active = true
@@ -579,9 +601,9 @@ function ozonAudit(result: {
   postingNumber: string;
   before: unknown;
   after: unknown;
-}) {
+}, marketplace: Marketplace = "ozon") {
   return {
-    entityType: "ozon_order",
+    entityType: `${marketplace}_order`,
     entityId: result.orderId,
     before: { postingNumber: result.postingNumber, ...asRecord(result.before) },
     after: result.after,

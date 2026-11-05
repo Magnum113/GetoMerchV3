@@ -1,4 +1,5 @@
 export const CORE_JOB_TYPES = [
+  "wb_orders_sync",
   "ozon_orders_sync",
   "ozon_finance_sync",
   "ozon_prices_sync",

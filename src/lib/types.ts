@@ -213,6 +213,8 @@ export interface FulfillmentItemDiagnostic {
 }
 
 export interface OzonOrder {
+  marketplace?: "ozon" | "wb";
+  wb?: { supplierStatus: string; status: string; supplyId: string | null };
   id: string;
   posting_number: string;
   order_id: number | null;
@@ -247,6 +249,7 @@ export interface OzonOrder {
 }
 
 export interface OzonOrderItem {
+  wb?: { nmId: string; chrtId: string; barcode: string | null; mappingError: string | null };
   id: string;
   order_id: string;
   offer_id: string;

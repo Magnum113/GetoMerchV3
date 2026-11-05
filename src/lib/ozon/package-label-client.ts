@@ -33,7 +33,7 @@ export async function downloadOzonPackageLabelBundle(input: {
   );
 }
 
-async function downloadPdfResponse(response: Response, fallbackFilename: string) {
+export async function downloadPdfResponse(response: Response, fallbackFilename: string) {
   if (!response.ok) {
     const payload = await response.json().catch(() => null) as ErrorPayload | null;
     throw new Error(

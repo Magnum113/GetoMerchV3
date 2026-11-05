@@ -17,6 +17,8 @@ import {
   type MarkingLabelDownloadReceipt,
 } from "@/lib/marking/order-state";
 import { api } from "@/lib/api";
+import { downloadWbLabels } from "@/lib/wb/label-client";
+import { POST_SHIPMENT_STATUSES, TERMINAL_STATUSES, isActiveOrder, urgencyCompare, marketplaceName, canDownloadMarketplaceLabel, wbStatusLabel } from "@/lib/marketplace/orders";
 import {
   downloadOzonPackageLabelBundle,
   downloadOzonPackageLabels,
@@ -31,17 +33,6 @@ import type { Inventory, OzonOrder, OzonOrderItem, Product, Warehouse, PrintInve
 import { OZON_STATUS_LABELS, OZON_STATUS_COLORS, WORKSHOP_STATUS_LABELS, WORKSHOP_STATUS_COLORS } from "@/lib/types";
 import { ShoppingBag, RefreshCw, CheckCircle2, AlertTriangle, PackageCheck, Hammer, X, Search, Undo2, ExternalLink, Truck, Send, Download, Loader2, ChevronDown } from "lucide-react";
 
-const POST_SHIPMENT_STATUSES = new Set([
-  "delivering",
-  "delivered",
-  "driver_pickup",
-  "sent_by_seller",
-  "arbitration",
-  "client_arbitration",
-  "not_accepted",
-]);
-const TERMINAL_STATUSES = new Set([...POST_SHIPMENT_STATUSES, "cancelled"]);
-const BULK_LABEL_STATUSES = new Set(["awaiting_deliver", "acceptance_in_progress"]);
 import { formatDate, formatMoney, errorMessage } from "@/lib/utils";
 
 const OrderItemMarkingControls = dynamic(
@@ -52,15 +43,6 @@ const OrderItemMarkingControls = dynamic(
 // Срочность заказа: дата отгрузки ↑ → дата создания на Ozon ↑ → дата записи.
 // Тот же порядок используется и при распределении остатков (availabilityByItem),
 // и при массовой отгрузке — чтобы списание шло в одинаковой последовательности.
-function urgencyCompare(a: OzonOrder, b: OzonOrder) {
-  const da = a.shipment_date ? Date.parse(a.shipment_date) : Infinity;
-  const db = b.shipment_date ? Date.parse(b.shipment_date) : Infinity;
-  if (da !== db) return da - db;
-  const ia = a.in_process_at ? Date.parse(a.in_process_at) : Infinity;
-  const ib = b.in_process_at ? Date.parse(b.in_process_at) : Infinity;
-  if (ia !== ib) return ia - ib;
-  return a.created_at.localeCompare(b.created_at);
-}
 
 export default function OrdersPage() {
   const markingEnabled = useAdminFeature("chestny_znak");
@@ -73,6 +55,7 @@ export default function OrdersPage() {
   const [syncing, setSyncing] = useState(false);
   const [search, setSearch] = useState("");
   const [tab, setTab] = useState<"active" | "shipped" | "all">("active");
+  const [marketplace, setMarketplace] = useState<"all" | "ozon" | "wb">("all");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [labelBundleBusy, setLabelBundleBusy] = useState(false);
@@ -81,7 +64,7 @@ export default function OrdersPage() {
     setLoading(true);
     try {
       const [o, w, i, pr] = await Promise.all([
-        api.listOzonOrders(),
+        api.listMarketplaceOrders(),
         api.listWarehouses(),
         api.listInventory(),
         api.listPrintInventory(),
@@ -152,11 +135,7 @@ export default function OrdersPage() {
   // Невыполнимый заказ остаётся в очереди, но не удерживает материалы у следующего.
   const availabilityByItem = useMemo(() => {
     const competing = orders
-      .filter((order) => (
-        order.source !== "fbo"
-        && !order.shipped_at
-        && !TERMINAL_STATUSES.has(order.status)
-      ))
+      .filter(isActiveOrder)
       .sort(urgencyCompare);
     return allocateOrderResources({
       orders: competing,
@@ -207,29 +186,35 @@ export default function OrdersPage() {
   async function doSync(scope: "active" | "all" = "active") {
     setSyncing(true);
     try {
-      const r = await api.syncOzonOrders({ scope, days: 60 });
+      const targets = marketplace === "all" ? ["ozon", "wb"] as const : [marketplace];
+      const results = await Promise.allSettled(targets.map(async channel => {
+      const r = channel === "wb" ? await api.syncWbOrders(scope) : await api.syncOzonOrders({ scope, days: 60 });
       const scopeLabel = r.scope === "active" ? "активных" : "всех";
       const warnings = [
         r.unmatchedItems ? `без SKU ${r.unmatchedItems}` : "",
-        r.failedOrders ? `не обновлено заказов ${r.failedOrders}` : "",
-        r.failedItemOrders ? `не обновлены позиции ${r.failedItemOrders}` : "",
+        "failedOrders" in r && r.failedOrders ? `не обновлено заказов ${r.failedOrders}` : "",
+        "failedItemOrders" in r && r.failedItemOrders ? `не обновлены позиции ${r.failedItemOrders}` : "",
       ].filter(Boolean).join(", ");
-      const message = `Синхронизировано ${scopeLabel}: ${r.fetched} (новых ${r.created}, обновлено ${r.updated})${warnings ? `, ${warnings}` : ""}`;
-      if (r.failedOrders || r.failedItemOrders) toast.warning(message);
+      const message = `${channel === "wb" ? "WB" : "Ozon"}: синхронизировано ${scopeLabel}: ${r.fetched} (новых ${r.created}, обновлено ${r.updated})${warnings ? `, ${warnings}` : ""}`;
+      if (warnings) toast.warning(message);
       else toast.success(message);
+      }));
+      results.forEach((result, index) => { if (result.status === "rejected") toast.error(`${targets[index]}: ${errorMessage(result.reason)}`); });
       await reload();
     } catch (e) { toast.error(errorMessage(e)); }
     finally { setSyncing(false); }
   }
 
   async function ship(order: OzonOrder) {
-    const question = markingEnabled && order.marking_shipping
+    const question = order.marketplace === "wb"
+      ? "Списать товар для этого задания WB со склада? Статус задания и поставки в кабинете WB не изменится."
+      : markingEnabled && order.marking_shipping
       ? "Подтвердить фактическую передачу заказа Ozon? Товар спишется со склада, а для КМ будет создан дистанционный вывод из оборота."
       : `Списать ${order.items?.length ?? 0} позиций со склада?`;
     if (!confirm(question)) return;
     try {
-      await api.shipOzonOrder(order.id, ownWarehouse?.id);
-      toast.success("Отправлено, товар списан");
+      await stockActions(order).ship(order.id, ownWarehouse?.id);
+      toast.success(order.marketplace === "wb" ? "Товар для WB списан со склада" : "Отправлено, товар списан");
       await reload();
     } catch (e) { toast.error(errorMessage(e)); }
   }
@@ -249,13 +234,15 @@ export default function OrdersPage() {
 
   async function produceAndShip(order: OzonOrder) {
     if (!ownWarehouse) return toast.error("Не настроен свой склад");
-    const question = markingEnabled && order.marking_shipping
+    const question = order.marketplace === "wb"
+      ? "Изготовить товар и списать его для задания WB? Спишутся заготовка и принт. Поставку нужно передать через кабинет WB отдельно."
+      : markingEnabled && order.marking_shipping
       ? "Произвести недостающие изделия и подтвердить их фактическую передачу Ozon? Для КМ будет создан дистанционный вывод из оборота."
       : "Произвести недостающие изделия и отправить заказ? Спишутся пустые и принты со склада.";
     if (!confirm(question)) return;
     try {
-      await api.fulfillOzonViaProduction({ ozonOrderId: order.id, ownWarehouseId: ownWarehouse.id });
-      toast.success("Произведено и отправлено, материалы списаны");
+      await stockActions(order).produce({ ozonOrderId: order.id, ownWarehouseId: ownWarehouse.id });
+      toast.success(order.marketplace === "wb" ? "Изготовлено для WB, материалы списаны" : "Произведено и отправлено, материалы списаны");
       await reload();
     } catch (e) { toast.error(errorMessage(e)); }
   }
@@ -264,7 +251,7 @@ export default function OrdersPage() {
     if (!defaultWorkshop) return toast.error("Не настроен цех вышивки");
     if (!confirm(`Создать заказ в цех на ${order.items?.length ?? 0} позиций?`)) return;
     try {
-      await api.createWorkshopOrderFromOzon({
+      await stockActions(order).workshop({
         ozonOrderId: order.id,
         workshopId: defaultWorkshop.id,
         ownWarehouseId: ownWarehouse?.id ?? null,
@@ -275,12 +262,14 @@ export default function OrdersPage() {
   }
 
   async function fulfillViaWorkshop(order: OzonOrder) {
-    const question = markingEnabled && order.marking_shipping
+    const question = order.marketplace === "wb"
+      ? "Принять готовый товар из цеха и списать его для задания WB? Статус поставки в кабинете WB не изменится."
+      : markingEnabled && order.marking_shipping
       ? "Подтвердить, что заказ произведён и фактически передан Ozon? Для КМ будет создан дистанционный вывод из оборота."
       : "Подтвердить, что заказ произведён и отправлен покупателю?";
     if (!confirm(question)) return;
     try {
-      await api.fulfillOzonViaWorkshop({ ozonOrderId: order.id, ownWarehouseId: ownWarehouse?.id ?? null });
+      await stockActions(order).fulfillWorkshop({ ozonOrderId: order.id, ownWarehouseId: ownWarehouse?.id ?? null });
       toast.success("Заказ закрыт, материалы списаны");
       await reload();
     } catch (e) { toast.error(errorMessage(e)); }
@@ -297,9 +286,9 @@ export default function OrdersPage() {
       : 0;
     const kinds = new Set(list.map((order) => fulfillKind(order)));
     const question = markedCount > 0
-      ? `Подтвердить фактическую передачу Ozon ${list.length} заказ(ов), включая маркируемых: ${markedCount}? Для их КМ будет создан дистанционный вывод из оборота.`
+      ? `Подтвердить складскую обработку ${list.length} заказ(ов), включая маркируемые Ozon: ${markedCount}? Для их КМ будет создан дистанционный вывод из оборота. Статусы поставок WB не изменятся.`
       : kinds.size === 1 && kinds.has("ship")
-        ? `Подтвердить передачу Ozon ${list.length} готовых заказ(ов)? Товары будут списаны со склада.`
+        ? `Подтвердить списание со склада ${list.length} готовых заказ(ов)?`
         : `Обработать ${list.length} заказ(ов)? Готовые товары или материалы для производства будут списаны со склада.`;
     if (!confirm(question)) return;
     setBulkBusy(true);
@@ -310,9 +299,9 @@ export default function OrdersPage() {
         const kind = fulfillKind(o);
         if (!kind) continue;
         try {
-          if (kind === "workshop") await api.fulfillOzonViaWorkshop({ ozonOrderId: o.id, ownWarehouseId: ownWarehouse?.id ?? null });
-          else if (kind === "ship") await api.shipOzonOrder(o.id, ownWarehouse?.id);
-          else await api.fulfillOzonViaProduction({ ozonOrderId: o.id, ownWarehouseId: ownWarehouse!.id });
+          if (kind === "workshop") await stockActions(o).fulfillWorkshop({ ozonOrderId: o.id, ownWarehouseId: ownWarehouse?.id ?? null });
+          else if (kind === "ship") await stockActions(o).ship(o.id, ownWarehouse?.id);
+          else await stockActions(o).produce({ ozonOrderId: o.id, ownWarehouseId: ownWarehouse!.id });
           ok.push(o.posting_number);
         } catch (e) {
           failed.push({ posting: o.posting_number, msg: errorMessage(e) });
@@ -330,22 +319,33 @@ export default function OrdersPage() {
   async function unship(order: OzonOrder) {
     if (!confirm("Вернуть товар на склад?")) return;
     try {
-      await api.unshipOzonOrder(order.id);
+      await stockActions(order).unship(order.id);
       toast.success("Возврат на склад");
       await reload();
     } catch (e) { toast.error(errorMessage(e)); }
   }
 
   async function downloadLabelBundle(targets: OzonOrder[]) {
-    if (targets.length === 0) return toast.error("Нет готовых этикеток Ozon");
+    if (targets.length === 0) return toast.error("Нет готовых этикеток");
     setLabelBundleBusy(true);
     try {
-      await downloadOzonPackageLabelBundle({
+      if (targets.every(order => order.marketplace === "wb")) {
+        await downloadWbLabels(targets);
+      } else if (targets.every(order => order.marketplace !== "wb")) {
+        await downloadOzonPackageLabelBundle({
         orders: targets.map((order) => ({
           id: order.id,
           postingNumber: order.posting_number,
         })),
-      });
+        });
+      } else {
+        const response = await fetch("/api/admin/marketplace/orders/labels", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ orders: targets.map(o => ({ id: o.id, marketplace: o.marketplace ?? "ozon" })) }),
+        });
+        const { downloadPdfResponse } = await import("@/lib/ozon/package-label-client");
+        await downloadPdfResponse(response, `marketplace-labels-${targets.length}.pdf`);
+      }
       toast.success(`Скачан один PDF для ${targets.length} отправлений`);
     } catch (error) {
       toast.error(errorMessage(error));
@@ -356,6 +356,7 @@ export default function OrdersPage() {
 
   const filtered = useMemo(() => {
     return orders.filter((o) => {
+      if (marketplace !== "all" && (o.marketplace ?? "ozon") !== marketplace) return false;
       // FBO-отправления отгружает сам Ozon — здесь они не нужны
       if (o.source === "fbo") return false;
       if (tab === "shipped" && !o.shipped_at && !POST_SHIPMENT_STATUSES.has(o.status)) return false;
@@ -370,21 +371,22 @@ export default function OrdersPage() {
       const right = b.in_process_at ? Date.parse(b.in_process_at) : 0;
       return right - left;
     });
-  }, [orders, tab, search]);
+  }, [orders, tab, search, marketplace]);
+  const marketplaceOrders = useMemo(() => orders.filter(o => marketplace === "all" || (o.marketplace ?? "ozon") === marketplace), [orders, marketplace]);
   const activeOrders = useMemo(
-    () => orders
-      .filter((o) => o.source !== "fbo" && !o.shipped_at && !TERMINAL_STATUSES.has(o.status))
+    () => marketplaceOrders
+      .filter(isActiveOrder)
       .sort(urgencyCompare),
-    [orders],
+    [marketplaceOrders],
   );
   const activeCount = activeOrders.length;
   const shippedCount = useMemo(
-    () => orders.filter((o) => o.source !== "fbo" && (o.shipped_at || POST_SHIPMENT_STATUSES.has(o.status))).length,
-    [orders],
+    () => marketplaceOrders.filter((o) => o.source !== "fbo" && (o.shipped_at || POST_SHIPMENT_STATUSES.has(o.status))).length,
+    [marketplaceOrders],
   );
   const fbsCount = useMemo(
-    () => orders.filter((o) => o.source !== "fbo").length,
-    [orders],
+    () => marketplaceOrders.filter((o) => o.source !== "fbo").length,
+    [marketplaceOrders],
   );
 
   // Складские и печатные массовые действия используют один выбор, но свои
@@ -399,13 +401,13 @@ export default function OrdersPage() {
   const selectable = tab === "active" && !bulkBusy && !labelBundleBusy;
   const bulkTargets = selectedOrders.length > 0 ? selectedFulfillable : fulfillable;
   const labelSource = selectedOrders.length > 0 ? selectedOrders : activeOrders;
-  const labelTargets = labelSource.filter(canDownloadBulkLabel);
+  const labelTargets = labelSource.filter(canDownloadMarketplaceLabel);
   const skippedLabelCount = labelSource.length - labelTargets.length;
   const bulkKinds = new Set(bulkTargets.map((order) => fulfillKind(order)));
   const bulkLabel = bulkKinds.size === 1 && bulkKinds.has("ship")
-    ? `Передать Ozon (${bulkTargets.length})`
+    ? `Списать со склада (${bulkTargets.length})`
     : bulkKinds.size === 1 && bulkKinds.has("produce")
-      ? `Произвести и передать Ozon (${bulkTargets.length})`
+      ? `Изготовить и списать (${bulkTargets.length})`
       : bulkKinds.size === 1 && bulkKinds.has("workshop")
         ? `Завершить заказы из цеха (${bulkTargets.length})`
         : `Обработать заказы (${bulkTargets.length})`;
@@ -428,8 +430,8 @@ export default function OrdersPage() {
   return (
     <div>
       <PageHeader
-        title="Заказы Ozon"
-        description="Рабочая очередь FBS и готовность заказов к передаче Ozon."
+        title="Заказы МП"
+        description="Рабочая очередь Ozon и Wildberries · FBS"
         action={
           <div className="flex flex-wrap gap-2">
             <Button onClick={() => doSync("active")} disabled={syncing} title="Тянет только заказы, требующие действий (ждут упаковки / отгрузки)">
@@ -442,9 +444,16 @@ export default function OrdersPage() {
         }
       />
 
+      <Tabs className="mb-4" value={marketplace} onValueChange={value => { setMarketplace(value as typeof marketplace); setSelected(new Set()); }}>
+        <TabsList className="h-auto flex-wrap">
+          <TabsTrigger value="all">Все МП</TabsTrigger>
+          <TabsTrigger value="ozon">Ozon ({orders.filter(o => o.marketplace !== "wb" && isActiveOrder(o)).length})</TabsTrigger>
+          <TabsTrigger value="wb">Wildberries ({orders.filter(o => o.marketplace === "wb" && isActiveOrder(o)).length})</TabsTrigger>
+        </TabsList>
+      </Tabs>
       <div className="flex flex-wrap items-center gap-3 mb-4">
-        <Tabs value={tab} onValueChange={(v) => { setTab(v as typeof tab); setSelected(new Set()); }}>
-          <TabsList>
+        <Tabs className="max-w-full" value={tab} onValueChange={(v) => { setTab(v as typeof tab); setSelected(new Set()); }}>
+          <TabsList className="h-auto max-w-full flex-wrap justify-start gap-y-1">
             <TabsTrigger value="active">Активные ({activeCount})</TabsTrigger>
             <TabsTrigger value="shipped">Отправленные ({shippedCount})</TabsTrigger>
             <TabsTrigger value="all">Все ({fbsCount})</TabsTrigger>
@@ -481,7 +490,7 @@ export default function OrdersPage() {
               onClick={() => downloadLabelBundle(labelTargets)}
               disabled={labelBundleBusy || bulkBusy || labelTargets.length === 0}
               title={skippedLabelCount > 0
-                ? `${skippedLabelCount} заказ(ов) ещё ждут упаковки, Ozon пока не сформировал для них этикетки`
+                ? `${skippedLabelCount} заказ(ов) ещё не готовы: Ozon — собрать заказ; WB — добавить в поставку`
                 : "Скачать один PDF со всеми этикетками 58x40 мм"}
             >
               {labelBundleBusy ? <Loader2 className="animate-spin" /> : <Download />}
@@ -512,7 +521,7 @@ export default function OrdersPage() {
           <EmptyState
             icon={ShoppingBag}
             title="Заказов ещё нет"
-            description="Нажми «Синхронизировать», чтобы подтянуть отправления FBS из Ozon за последние 60 дней."
+            description="Заказы выбранной площадки пока не загружены."
             action={<Button onClick={() => doSync("active")} disabled={syncing}><RefreshCw className="h-4 w-4" /> Синхронизировать</Button>}
           />
         </CardContent></Card>
@@ -530,7 +539,7 @@ export default function OrdersPage() {
               availabilityByItem={availabilityByItem}
               canSendToWorkshop={workshopEligible(o)}
               canProduceAndShip={canProduceAndShip(o)}
-              markingEnabled={markingEnabled}
+              markingEnabled={markingEnabled && o.marketplace !== "wb"}
               selectable={selectable}
               selected={selected.has(o.id)}
               onToggleSelect={() => toggleOne(o.id)}
@@ -567,12 +576,14 @@ function OrderCard({ order, ready, availabilityByItem, canSendToWorkshop, canPro
   onMarkingChanged: () => Promise<void>;
   onMarkingLabelRendered: (receipt: MarkingLabelDownloadReceipt) => void;
 }) {
-  const statusLabel = OZON_STATUS_LABELS[order.status] ?? order.status;
+  const wb = order.marketplace === "wb";
+  const name = marketplaceName(order);
+  const statusLabel = wb ? wbStatusLabel(order) : OZON_STATUS_LABELS[order.status] ?? order.status;
   const statusColor = OZON_STATUS_COLORS[order.status] ?? "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300";
   const shipped = !!order.shipped_at;
   const onOzonSide = POST_SHIPMENT_STATUSES.has(order.status);
   const cancelled = order.status === "cancelled";
-  const showActions = !cancelled && !onOzonSide;
+  const showActions = !cancelled && !onOzonSide && order.status !== "wb_unknown";
   const showAvailability = !shipped && !cancelled && !onOzonSide;
   const wsLinked = !!order.workshop_order_id && !shipped && !cancelled && !onOzonSide;
   const ws = order.workshop_order ?? null;
@@ -583,11 +594,12 @@ function OrderCard({ order, ready, availabilityByItem, canSendToWorkshop, canPro
   async function downloadLabels() {
     setLabelBusy(true);
     try {
-      await downloadOzonPackageLabels({
+      if (wb) await downloadWbLabels([order]);
+      else await downloadOzonPackageLabels({
         orderId: order.id,
         postingNumber: order.posting_number,
       });
-      toast.success("Этикетки Ozon скачаны");
+      toast.success(`Этикетки ${name} скачаны`);
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -610,8 +622,9 @@ function OrderCard({ order, ready, availabilityByItem, canSendToWorkshop, canPro
             )}
             <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="outline" className={wb ? "text-fuchsia-700 border-fuchsia-200" : "text-blue-700 border-blue-200"}>{name}</Badge>
               <CardTitle className="text-[15px] font-semibold">
-                <span className="text-muted-foreground">Отправление </span>
+                <span className="text-muted-foreground">{wb ? "Задание " : "Отправление "}</span>
                 <span className="font-mono text-foreground">{order.posting_number}</span>
               </CardTitle>
               <Badge className={statusColor}>{statusLabel}</Badge>
@@ -637,7 +650,8 @@ function OrderCard({ order, ready, availabilityByItem, canSendToWorkshop, canPro
                   Отгрузить до {formatDate(order.shipment_date)}
                 </span>
               )}
-              <span>{unitCount} {pluralizeUnits(unitCount)}</span>
+                {wb && order.in_process_at && <span>Создан {formatDate(order.in_process_at)}</span>}
+                <span>{unitCount} {pluralizeUnits(unitCount)}</span>
               {order.total_price != null && <span className="font-medium text-foreground">{formatMoney(order.total_price)}</span>}
             </div>
             </div>
@@ -648,29 +662,29 @@ function OrderCard({ order, ready, availabilityByItem, canSendToWorkshop, canPro
                 size="sm"
                 variant="outline"
                 onClick={downloadLabels}
-                disabled={labelBusy}
-                title="Скачать PDF этикеток Ozon: QR заказа и штрихкод товара, 58x40 мм. Ozon формирует данные после сборки заказа."
+                disabled={labelBusy || (wb && !canDownloadMarketplaceLabel(order))}
+                title={wb ? "Оригинальный стикер WB в PDF 58x40 мм. Сначала добавьте задание в поставку WB и синхронизируйте." : "Оригинальный PDF Ozon 58x40 мм после сборки заказа."}
               >
                 {labelBusy ? <Loader2 className="animate-spin" /> : <Download />}
-                Этикетки Ozon
+                Этикетки {name}
               </Button>
             )}
             {showActions && !shipped && wsLinked && (
               <Button size="sm" onClick={onFulfillViaWorkshop} disabled={markingBlocked}>
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                {markingEnabled && order.marking_shipping ? "Произвели и передали Ozon" : "Произвели и отправили"}
+                {wb ? "Завершить и списать" : markingEnabled && order.marking_shipping ? "Произвели и передали Ozon" : "Произвели и отправили"}
               </Button>
             )}
             {showActions && !shipped && !wsLinked && ready && (
               <Button size="sm" onClick={onShip} disabled={markingBlocked}>
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                {markingEnabled && order.marking_shipping ? "Передал Ozon" : "Отправил заказ"}
+                {wb ? "Списать со склада" : markingEnabled && order.marking_shipping ? "Передал Ozon" : "Отправил заказ"}
               </Button>
             )}
             {showActions && !shipped && !wsLinked && !ready && canProduceAndShip && (
               <Button size="sm" onClick={onProduceAndShip} disabled={markingBlocked}>
                 <Hammer className="h-3.5 w-3.5" />
-                {markingEnabled && order.marking_shipping ? "Произвёл и передал Ozon" : "Произвёл и отправил"}
+                {wb ? "Изготовить и списать" : markingEnabled && order.marking_shipping ? "Произвёл и передал Ozon" : "Произвёл и отправил"}
               </Button>
             )}
             {showActions && !shipped && !wsLinked && !ready && !canProduceAndShip && canSendToWorkshop && (
@@ -684,11 +698,11 @@ function OrderCard({ order, ready, availabilityByItem, canSendToWorkshop, canPro
               </Button>
             )}
             {onOzonSide && !shipped && (
-              <Badge variant="outline" className="gap-1"><Truck className="h-3 w-3" /> У Ozon</Badge>
+              <Badge variant="outline" className="gap-1"><Truck className="h-3 w-3" /> У {name}</Badge>
             )}
-            <Button size="icon" variant="ghost" asChild title="Открыть отправление в Ozon" className="hidden sm:inline-flex">
+            <Button size="icon" variant="ghost" asChild title={`Открыть кабинет ${name}`} className="hidden sm:inline-flex">
               <a
-                href={`https://seller.ozon.ru/app/postings/${order.source === "fbo" ? "fbo" : "fbs"}?postingDetails=${order.posting_number}`}
+                href={wb ? "https://seller.wildberries.ru/marketplace-orders/new-tasks" : `https://seller.ozon.ru/app/postings/${order.source === "fbo" ? "fbo" : "fbs"}?postingDetails=${order.posting_number}`}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -738,14 +752,10 @@ function OrderCard({ order, ready, availabilityByItem, canSendToWorkshop, canPro
 }
 
 function markingCanShip(order: OzonOrder, markingEnabled: boolean) {
-  return !markingEnabled
+  return order.marketplace === "wb" || !markingEnabled
     || !order.marking_shipping
     || order.marking_shipping.mode !== "enforce"
     || order.marking_shipping.allowed;
-}
-
-function canDownloadBulkLabel(order: OzonOrder) {
-  return BULK_LABEL_STATUSES.has(order.status) && order.source !== "fbo";
 }
 
 function ItemRow({
@@ -773,11 +783,11 @@ function ItemRow({
         ) : (
           <div>
             <div className="font-medium">{item.name ?? item.offer_id}</div>
-            <div className="text-[11px] font-mono text-muted-foreground">{item.offer_id}</div>
+            <div className="break-all text-[11px] font-mono text-muted-foreground">{item.offer_id}</div>
           </div>
         )}
         {item.product && (
-          <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+          <div className="mt-1 break-all font-mono text-[11px] text-muted-foreground">
             {item.offer_id}
           </div>
         )}
@@ -786,6 +796,7 @@ function ItemRow({
             <AvailabilityBadge a={availability} />
           </div>
         )}
+        {item.wb?.mappingError && <p className="mt-1 text-xs text-destructive">{item.wb.mappingError}</p>}
         {markingEnabled ? (
           <OrderItemMarkingControls
             item={item}
@@ -887,13 +898,18 @@ function ResourceBadge({ label, value, need }: { label: string; value: number; n
 }
 
 function OrderTechnicalDetails({ order }: { order: OzonOrder }) {
+  const name = marketplaceName(order);
   const itemRows = order.items?.flatMap((item) => [
     { label: `Позиция ${item.offer_id}`, value: item.fulfillment?.id ?? item.fulfillment_item_id },
     { label: `Ozon SKU ${item.offer_id}`, value: item.ozon_sku },
+    { label: `WB nmID / chrtID ${item.offer_id}`, value: item.wb ? `${item.wb.nmId} / ${item.wb.chrtId}` : null },
+    { label: `Штрихкод WB ${item.offer_id}`, value: item.wb?.barcode },
   ]) ?? [];
   const rows = [
-    { label: "Номер заказа Ozon", value: order.order_number },
-    { label: "Ozon order ID", value: order.order_id?.toString() },
+    { label: `Номер заказа ${name}`, value: order.order_number },
+    { label: `${name} order ID`, value: order.order_id?.toString() },
+    { label: "Статусы WB", value: order.wb ? `${order.wb.supplierStatus} / ${order.wb.status}` : null },
+    { label: "Поставка WB", value: order.wb?.supplyId },
     { label: "Внутренний ID", value: order.id },
     { label: "ID исполнения", value: order.fulfillment?.id ?? order.fulfillment_order_id },
     { label: "Ключ источника", value: order.fulfillment?.source_order_key },
@@ -957,4 +973,18 @@ function blankKeysFromOrders(orders: OzonOrder[]) {
     }
   }
   return Array.from(keys.values());
+}
+
+function stockActions(order: OzonOrder) {
+  if (order.marketplace !== "wb") return {
+    ship: api.shipOzonOrder, unship: api.unshipOzonOrder,
+    produce: api.fulfillOzonViaProduction, workshop: api.createWorkshopOrderFromOzon,
+    fulfillWorkshop: api.fulfillOzonViaWorkshop,
+  };
+  return {
+    ship: api.shipWbOrder, unship: api.unshipWbOrder,
+    produce: (args: Parameters<typeof api.fulfillOzonViaProduction>[0]) => api.fulfillWbViaProduction({ orderId: args.ozonOrderId, ownWarehouseId: args.ownWarehouseId }),
+    workshop: (args: Parameters<typeof api.createWorkshopOrderFromOzon>[0]) => api.createWorkshopOrderFromWb({ orderId: args.ozonOrderId, workshopId: args.workshopId, ownWarehouseId: args.ownWarehouseId }),
+    fulfillWorkshop: (args: Parameters<typeof api.fulfillOzonViaWorkshop>[0]) => api.fulfillWbViaWorkshop({ orderId: args.ozonOrderId, ownWarehouseId: args.ownWarehouseId }),
+  };
 }

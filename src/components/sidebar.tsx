@@ -33,7 +33,7 @@ type NavSection = { label: string; items: NavItem[] };
 // Основная админка (Ozon-учёт). НЕ редактировать в задачах про Komui.
 const NAV: NavItem[] = [
   { href: "/", label: "Аналитика", icon: LineChart },
-  { href: "/orders", label: "Заказы Ozon", icon: ShoppingBag },
+  { href: "/orders", label: "Заказы МП", icon: ShoppingBag },
   { href: "/marking", label: "Честный знак", icon: ScanLine },
   { href: "/ozon/import", label: "Импорт Ozon", icon: DownloadCloud },
   { href: "/inventory", label: "Остатки", icon: WarehouseIcon },

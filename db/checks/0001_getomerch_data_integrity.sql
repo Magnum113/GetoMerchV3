@@ -59,7 +59,10 @@ expected_tables(table_name) as (
     ('merch_expenses'),
     ('merch_ozon_import_runs'),
     ('merch_ozon_import_items'),
-    ('merch_admin_feature_flags')
+    ('merch_admin_feature_flags'),
+    ('merch_wb_listings'),
+    ('merch_wb_orders'),
+    ('merch_wb_order_items')
 ),
 all_rows(table_name, payload) as materialized (
   select 'merch_warehouses', to_jsonb(t) from public.merch_warehouses t
@@ -121,6 +124,9 @@ all_rows(table_name, payload) as materialized (
   union all select 'merch_ozon_import_runs', to_jsonb(t) from public.merch_ozon_import_runs t
   union all select 'merch_ozon_import_items', to_jsonb(t) from public.merch_ozon_import_items t
   union all select 'merch_admin_feature_flags', to_jsonb(t) from public.merch_admin_feature_flags t
+  union all select 'merch_wb_listings', to_jsonb(t) from public.merch_wb_listings t
+  union all select 'merch_wb_orders', to_jsonb(t) from public.merch_wb_orders t
+  union all select 'merch_wb_order_items', to_jsonb(t) from public.merch_wb_order_items t
 ),
 not_null_columns as (
   select c.table_name, c.column_name

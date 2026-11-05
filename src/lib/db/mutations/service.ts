@@ -85,6 +85,12 @@ export async function dispatchServerAdminMutation(
           if (OZON_ACTIONS.has(action)) {
             return ozonMutation(query, action, args, checkpoint, context);
           }
+          const wbAction = ({
+            shipWbOrder: "shipOzonOrder", unshipWbOrder: "unshipOzonOrder",
+            createWorkshopOrderFromWb: "createWorkshopOrderFromOzon",
+            fulfillWbViaWorkshop: "fulfillOzonViaWorkshop", fulfillWbViaProduction: "fulfillOzonViaProduction",
+          } as Record<string, string>)[action];
+          if (wbAction) return ozonMutation(query, wbAction, args, checkpoint, context, "wb");
           if (CATALOG_ACTIONS.has(action)) return catalogMutation(query, action, args);
           throw new DatabaseBusinessError(
             "unsupported_mutation",

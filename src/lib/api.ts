@@ -286,8 +286,9 @@ async function adminGetAllInventory(warehouseId?: string, options: AdminRequestO
 async function adminGetOzonOrdersPage(
   offset = 0,
   options: AdminRequestOptions = {},
+  marketplace: "ozon" | "wb" = "ozon",
 ): Promise<OzonOrderPage> {
-  const payload = await adminGetPayload<OzonOrder[]>("/api/admin/ozon/orders", {
+  const payload = await adminGetPayload<OzonOrder[]>(`/api/admin/${marketplace}/orders`, {
     limit: 200,
     offset,
   }, ADMIN_REQUEST_TIMEOUT_MS, options);
@@ -298,7 +299,7 @@ async function adminGetOzonOrdersPage(
   };
 }
 
-async function adminGetAllOzonOrders(options: AdminRequestOptions = {}) {
+async function adminGetAllOzonOrders(options: AdminRequestOptions = {}, marketplace: "ozon" | "wb" = "ozon") {
   const maxRows = 10_000;
   const rows: OzonOrder[] = [];
   const seenIds = new Set<string>();
@@ -306,7 +307,7 @@ async function adminGetAllOzonOrders(options: AdminRequestOptions = {}) {
 
   while (rows.length < maxRows) {
     options.signal?.throwIfAborted();
-    const page = await adminGetOzonOrdersPage(offset, options);
+    const page = await adminGetOzonOrdersPage(offset, options, marketplace);
     for (const item of page.items) {
       if (seenIds.has(item.id)) {
         throw new Error("Заказы изменились во время загрузки. Обновите страницу, чтобы получить согласованные данные.");
@@ -645,6 +646,18 @@ export const api = {
 
   // ---------- OZON ORDERS ----------
   listOzonOrders: (options: AdminRequestOptions = {}) => adminGetAllOzonOrders(options),
+  async listMarketplaceOrders(options: AdminRequestOptions = {}) {
+    const [ozon, wb] = await Promise.all([adminGetAllOzonOrders(options), adminGetAllOzonOrders(options, "wb")]);
+    return [...ozon.map(order => ({ ...order, marketplace: "ozon" as const })), ...wb];
+  },
+  shipWbOrder: (orderId: string, preferredWarehouseId?: string) => adminRpc<void>("shipWbOrder", [orderId, preferredWarehouseId]),
+  unshipWbOrder: (orderId: string) => adminRpc<void>("unshipWbOrder", [orderId]),
+  createWorkshopOrderFromWb: (args: { orderId: string; workshopId: string; ownWarehouseId?: string | null }) => adminRpc<string>("createWorkshopOrderFromWb", [args]),
+  fulfillWbViaWorkshop: (args: { orderId: string; ownWarehouseId?: string | null }) => adminRpc<void>("fulfillWbViaWorkshop", [args]),
+  fulfillWbViaProduction: (args: { orderId: string; ownWarehouseId: string }) => adminRpc<void>("fulfillWbViaProduction", [args]),
+  async syncWbOrders(scope: "active" | "all" = "active") {
+    return (await startAndWaitForJob<import("@/lib/wb/domain").WbSyncResult>(`/api/admin/wb/orders/sync?scope=${scope}`, { method: "POST" })).result;
+  },
   findBlankFor: (product: Product) => adminRpc<Product | null>("findBlankFor", [product]),
   shipOzonOrder: (orderId: string, preferredWarehouseId?: string) =>
     adminRpc<void>("shipOzonOrder", [orderId, preferredWarehouseId]),

@@ -21,6 +21,8 @@ import { executeOrdersSync } from "@/lib/ozon/sync-orders";
 import { executePricesSync } from "@/lib/ozon/sync-prices";
 import { parseOzonImportSelection } from "@/lib/ozon/import-selection";
 import { assertAdminWritesEnabled } from "@/lib/admin/maintenance";
+import { executeWbOrdersSync } from "@/lib/wb/sync-orders";
+import { WbApiError } from "@/lib/wb/client";
 
 export async function runBackgroundWorker() {
   assertAdminWritesEnabled();
@@ -108,7 +110,8 @@ async function executeClaimedJob(
   } catch (error) {
     await progressChain.catch(() => undefined);
     const cancelled = error instanceof JobCancelledError;
-    const retryable = !cancelled && (error instanceof WorkerStoppingError || isRetryableOzonError(error));
+    const retryable = !cancelled && (error instanceof WorkerStoppingError || isRetryableOzonError(error)
+      || (error instanceof WbApiError && (error.status === 429 || error.status >= 500)));
     const state = await failJob(job.id, workerId, error, retryable);
     console.error("[worker] job did not complete", {
       jobId: job.id,
@@ -123,6 +126,9 @@ async function executeClaimedJob(
 
 async function dispatchJob(context: JobExecutionContext) {
   switch (context.job.type) {
+    case "wb_orders_sync":
+      if (context.job.payload.scope !== "active" && context.job.payload.scope !== "all") throw new Error("Invalid WB sync scope");
+      return executeWbOrdersSync(context);
     case "ozon_orders_sync":
       validateOrdersPayload(context.job.payload);
       return executeOrdersSync(context);

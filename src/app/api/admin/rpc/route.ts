@@ -14,6 +14,11 @@ export const dynamic = "force-dynamic";
 type AdminRpcAction = (typeof ADMIN_RPC_ACTIONS)[number];
 
 const ADMIN_RPC_ACTIONS = [
+  "shipWbOrder",
+  "unshipWbOrder",
+  "createWorkshopOrderFromWb",
+  "fulfillWbViaWorkshop",
+  "fulfillWbViaProduction",
   "listWarehouses",
   "listCategories",
   "listFabrics",
@@ -153,7 +158,8 @@ async function dispatchMutationAction(
       faultAfter,
     });
   }
-  const method = adminSupabaseApi[action] as (...input: unknown[]) => Promise<unknown>;
+  if (!(action in adminSupabaseApi)) throw new AdminApiError(503, "maintenance", "Операции WB требуют серверную базу данных.");
+  const method = adminSupabaseApi[action as keyof typeof adminSupabaseApi] as (...input: unknown[]) => Promise<unknown>;
   return method(...args);
 }
 
