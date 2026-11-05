@@ -19,6 +19,7 @@ export async function executeWbOrdersSync(context: JobExecutionContext): Promise
     cursor = { limit: 100, updatedAt: data.cursor.updatedAt, nmID: data.cursor.nmID };
   }
   const products = (await query<{ id: string; sku: string | null; legacy_skus: string[] | null }>("SELECT id, sku, legacy_skus FROM merch_products WHERE is_blank = false ORDER BY id")).rows;
+  const productById = new Map(products.map(product => [product.id, product]));
   const listings = cards.flatMap(card => card.sizes.map(size => {
     const sku = wbSizeSku(card.vendorCode, size.techSize);
     const productId = matchWbProduct(sku, products);
@@ -26,7 +27,7 @@ export async function executeWbOrdersSync(context: JobExecutionContext): Promise
       nm_id: card.nmID, chrt_id: size.chrtID, seller_article: card.vendorCode,
       tech_size: size.techSize, barcodes: size.skus, title: card.title,
       product_id: productId, mapping_error: productId ? null : `Нет однозначного SKU: ${sku ?? `${card.vendorCode} / ${size.techSize}`}`,
-      offer_id: sku ?? card.vendorCode,
+      offer_id: (productId ? productById.get(productId)?.sku : null) ?? sku ?? card.vendorCode,
     };
   }));
   const bySize = new Map(listings.map(l => [`${l.nm_id}:${l.chrt_id}`, l]));

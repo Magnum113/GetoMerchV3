@@ -23,11 +23,11 @@ async function main() {
   const category = await id("INSERT INTO merch_product_categories(name,slug) VALUES ('T-shirt','tshirt')");
   const fabric = await id("INSERT INTO merch_fabric_types(name,slug) VALUES ('Cotton','regular')");
   const color = await id("INSERT INTO merch_colors(name) VALUES ('Black')");
-  const size = await id("INSERT INTO merch_sizes(name) VALUES ('S')");
+  const size = await id("INSERT INTO merch_sizes(name) VALUES ('XXL')");
   const design = await id("INSERT INTO merch_designs(name,type,code) VALUES ('Test','print','D99')");
   const decoration = await id("INSERT INTO merch_decoration_types(name,slug,made_at) VALUES ('Print','print','own')");
   const blank = await id("INSERT INTO merch_products(category_id,fabric_id,color_id,size_id,sku,is_blank) VALUES ($1,$2,$3,$4,'BLANK-S',true)", [category, fabric, color, size]);
-  const product = await id("INSERT INTO merch_products(category_id,fabric_id,color_id,size_id,design_id,decoration_type_id,sku) VALUES ($1,$2,$3,$4,$5,$6,'D99-TSH-PRT-BLK-S')", [category, fabric, color, size, design, decoration]);
+  const product = await id("INSERT INTO merch_products(category_id,fabric_id,color_id,size_id,design_id,decoration_type_id,sku) VALUES ($1,$2,$3,$4,$5,$6,'D99-TSH-PRT-BLK-2XL')", [category, fabric, color, size, design, decoration]);
   await pool.query("INSERT INTO merch_inventory(product_id,warehouse_id,quantity) VALUES ($1,$3,0),($2,$3,4)", [product, blank, wh]);
   await pool.query("INSERT INTO merch_print_inventory(design_id,warehouse_id,quantity) VALUES ($1,$2,4)", [design, wh]);
   // All application queries run with the real restricted role, including new pool connections.
@@ -41,7 +41,7 @@ async function main() {
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     let data: unknown;
-    if (url.includes("/content/v2/get/cards/list")) data = { cards: [{ nmID: 99, vendorCode: "D99-TSH-PRT-BLK", title: "Test", sizes: [{ chrtID: 1, techSize: "S", skus: ["barcode"] }] }], cursor: { total: 1 } };
+    if (url.includes("/content/v2/get/cards/list")) data = { cards: [{ nmID: 99, vendorCode: "D99-TSH-PRT-BLK", title: "Test", sizes: [{ chrtID: 1, techSize: "XXL", skus: ["barcode"] }] }], cursor: { total: 1 } };
     else if (url.endsWith("/orders/new")) data = { orders: external.filter(o => status.get(o.id)?.supplierStatus === "new") };
     else if (url.includes("/orders?")) data = { orders: external, next: 0 };
     else if (url.endsWith("/orders/status")) {
@@ -61,6 +61,7 @@ async function main() {
   assert.equal(rows.length, 3);
   assert.equal(rows[0].marketplace, "wb");
   assert.equal(rows[0].items?.[0].product_id, product);
+  assert.equal(rows[0].items?.[0].offer_id, "D99-TSH-PRT-BLK-2XL");
   const ids = new Map(rows.map(o => [Number(o.posting_number), o.id]));
   const mutation = (action: string, args: unknown[], key = randomUUID(), faultAfter?: string) => dispatchServerAdminMutation(action, args, { actor: "wb-test", sessionId: "test", requestId: randomUUID(), idempotencyKey: key, faultAfter });
   omitStatus = true;

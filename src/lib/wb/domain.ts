@@ -32,7 +32,12 @@ export function wbSizeSku(article: string, size: string) {
 }
 
 export function matchWbProduct(sku: string | null, products: Array<{ id: string; sku: string | null; legacy_skus?: string[] | null }>) {
-  const ids = new Set(products.filter(p => sku != null && (p.sku === sku || p.legacy_skus?.includes(sku))).map(p => p.id));
+  const normalize = (value: string) => value.replace(/-2XL$/, "-XXL");
+  const target = sku ? normalize(sku) : null;
+  const ids = new Set(products.filter(p => target != null && (
+    (p.sku != null && normalize(p.sku) === target)
+    || p.legacy_skus?.some(alias => normalize(alias) === target)
+  )).map(p => p.id));
   return ids.size === 1 ? [...ids][0] : null;
 }
 
