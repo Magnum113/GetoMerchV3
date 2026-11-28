@@ -20,6 +20,7 @@ function run() {
   preparationSharesStockAcrossMarketplaces();
   preparationKeepsCompleteKitsFirst();
   preparationSplitsWorkshopShortagesAndProtectsJobsInProgress();
+  preparationSeparatesPurchasesForTheSameBlankByDestination();
   preparationAccountsForFinishedAndUnknownItems();
   console.log("Marketplace resource allocation and preparation checks passed.");
 }
@@ -70,10 +71,32 @@ function preparationSplitsWorkshopShortagesAndProtectsJobsInProgress() {
   const plan = preparation([later, inProgress], { blank: { workshop: 3, own: 2 } });
   const summary = summarizeOrderPreparation(plan, [later, inProgress]);
   assert.deepEqual(summary.prepare, []);
-  assert.deepEqual(summary.transfer.map(({ quantity, destination }) => [quantity, destination]), [[2, "Цех"]]);
-  assert.deepEqual(summary.order.map((row) => row.quantity), [1]);
+  assert.deepEqual(summary.transfer.map(({ quantity, destination }) => [quantity, destination?.name]), [[2, "Цех"]]);
+  assert.deepEqual(summary.order.map(({ quantity, destination }) => [quantity, destination?.name]), [[1, "Цех"]]);
   assert.deepEqual(summarizeOrderPreparation(plan, [inProgress]).transfer, []);
   assert.deepEqual(summarizeOrderPreparation(plan, [inProgress]).order, []);
+}
+
+function preparationSeparatesPurchasesForTheSameBlankByDestination() {
+  const printed = product("printed", "shared-blank", "design-print", "m");
+  const embroidered = product("embroidered", "shared-blank", "design-embroidery", "m");
+  embroidered.decoration_type = { ...embroidered.decoration_type!, made_at: "workshop" };
+  const orders = [
+    order("print", [item("printed-shirt", printed, 2)]),
+    order("embroidery", [item("embroidered-shirt", embroidered, 3)]),
+  ];
+  const plan = preparation(orders, { "shared-blank": { workshop: 1 } }, { "design-print": 1 });
+  const summary = summarizeOrderPreparation(plan, orders);
+  const blanks = summary.order.filter((row) => row.key.startsWith("blank:"));
+  assert.equal(blanks.length, 2);
+  assert.notEqual(blanks[0].key, blanks[1].key);
+  assert.deepEqual(new Map(blanks.map((row) => [row.destination?.name, row.quantity])), new Map([
+    ["Свой цех", 2],
+    ["Цех", 2],
+  ]));
+  const print = summary.order.find((row) => row.key.startsWith("design-print|"));
+  assert.equal(print?.destination?.name, "Свой цех");
+  assert.equal(print?.quantity, 1);
 }
 
 function preparationAccountsForFinishedAndUnknownItems() {

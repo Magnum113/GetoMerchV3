@@ -7,26 +7,30 @@ type PreparationInput = Pick<OrderResourceAllocationInput, "orders" | "productSt
 };
 
 type Material = { key: string; label: string };
+type Destination = { id: string; name: string };
 type Action = "prepare" | "transfer" | "order";
-type PlanLine = Material & { orderId: string; action: Action; quantity: number; destination?: string };
+type PlanLine = Material & { orderId: string; action: Action; quantity: number; destination?: Destination };
 type Demand = {
   quantity: number;
   blankId?: string;
   blank: Material;
   print?: Material;
-  destination?: string;
+  workshop?: Destination;
 };
+
+const ownDestination: Destination = { id: "own", name: "Свой цех" };
 
 export function planOrderPreparation(input: PreparationInput) {
   const stock = new Map([...input.productStock].map(([id, rows]) => [id, new Map(rows)]));
   const ownId = input.ownWarehouse?.id;
+  const defaultWorkshop = input.defaultWorkshop && { id: input.defaultWorkshop.id, name: input.defaultWorkshop.name };
   const ownPrints = new Map([...input.printStock].map(([id, rows]) => [id, ownId ? rows.get(ownId) ?? 0 : 0]));
   const lines: PlanLine[] = [];
   const unresolved = new Map<string, number>();
   const pending = new Map<string, Demand[]>();
   const missingPlainProduct = new Set<string>();
 
-  const add = (orderId: string, action: Action, material: Material, quantity: number, destination?: string) => {
+  const add = (orderId: string, action: Action, material: Material, quantity: number, destination?: Destination) => {
     if (quantity > 0) lines.push({ ...material, orderId, action, quantity, destination });
   };
   const flag = (orderId: string) => unresolved.set(orderId, (unresolved.get(orderId) ?? 0) + 1);
@@ -46,14 +50,14 @@ export function planOrderPreparation(input: PreparationInput) {
   }
 
   function planMaterials(orderId: string, demand: Demand) {
-    const { quantity, blankId, blank, print, destination } = demand;
+    const { quantity, blankId, blank, print, workshop } = demand;
     const ownBlanks = take(blankId ? stock.get(blankId) : undefined, ownId, quantity);
-    add(orderId, destination ? "transfer" : "prepare", blank, ownBlanks, destination);
-    add(orderId, "order", blank, quantity - ownBlanks);
+    add(orderId, workshop ? "transfer" : "prepare", blank, ownBlanks, workshop);
+    add(orderId, "order", blank, quantity - ownBlanks, workshop ?? ownDestination);
     if (print && ownId) {
       const available = take(ownPrints, print.key, quantity);
       add(orderId, "prepare", print, available);
-      add(orderId, "order", print, quantity - available);
+      add(orderId, "order", print, quantity - available, ownDestination);
     }
   }
 
@@ -67,10 +71,10 @@ export function planOrderPreparation(input: PreparationInput) {
       remainingOrders.push(order);
       continue;
     }
-    const destination = input.warehouseNameById.get(workshop.workshop_id) ?? "Цех вышивки";
+    const destination = { id: workshop.workshop_id, name: input.warehouseNameById.get(workshop.workshop_id) ?? "Цех вышивки" };
     for (const item of order.items ?? []) {
       if (!item.product) { flag(order.id); continue; }
-      const demand = { ...demandFor(item.product, item.quantity), destination };
+      const demand = { ...demandFor(item.product, item.quantity), workshop: destination };
       coverInWorkshop(demand, workshop.workshop_id);
       if (demand.quantity) workshopBacklog.push({ orderId: order.id, demand });
     }
@@ -105,14 +109,14 @@ export function planOrderPreparation(input: PreparationInput) {
     for (const { product, quantity } of unfinished.get(order.id) ?? []) {
       const demand = demandFor(product, quantity);
       if (product.is_blank) {
-        add(order.id, "order", demand.blank, quantity);
+        add(order.id, "order", demand.blank, quantity, ownDestination);
         missingPlainProduct.add(order.id);
         continue;
       }
       if (product.decoration_type?.made_at === "workshop") {
-        if (!input.defaultWorkshop) { flag(order.id); continue; }
-        demand.destination = input.defaultWorkshop.name;
-        coverInWorkshop(demand, input.defaultWorkshop.id);
+        if (!defaultWorkshop) { flag(order.id); continue; }
+        demand.workshop = defaultWorkshop;
+        coverInWorkshop(demand, defaultWorkshop.id);
       } else {
         if (!product.design_id || !ownId) { flag(order.id); continue; }
         demand.print = { key: product.design_id, label: `Принт · ${product.design?.name ?? product.sku ?? "Без названия"}` };
@@ -162,7 +166,7 @@ export function summarizeOrderPreparation(plan: ReturnType<typeof planOrderPrepa
   };
   for (const { orderId, action, key, label, quantity, destination } of plan.lines) {
     if (!ids.has(orderId)) continue;
-    const rowKey = `${key}|${destination ?? ""}`;
+    const rowKey = `${key}|${destination?.id ?? ""}`;
     const group = groups[action];
     const row = group.get(rowKey);
     group.set(rowKey, { key: rowKey, label, destination, quantity: (row?.quantity ?? 0) + quantity });

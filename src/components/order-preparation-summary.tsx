@@ -8,12 +8,37 @@ const sections = [
   { key: "order", title: "Заказать", icon: ShoppingCart },
 ] as const;
 
+type Summary = ReturnType<typeof summarizeOrderPreparation>;
+
+function MaterialRows({ rows, showDestination = false }: { rows: Summary["order"]; showDestination?: boolean }) {
+  return (
+    <ul className="divide-y">
+      {rows.map((row) => (
+        <li key={row.key} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 py-1.5 text-sm">
+          <div className="min-w-0 break-words [overflow-wrap:anywhere]">
+            {row.label}
+            {showDestination && row.destination && <div className="text-xs text-muted-foreground">{row.destination.name}</div>}
+          </div>
+          <span className="whitespace-nowrap font-semibold tabular-nums">{row.quantity} шт.</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function OrderPreparationSummary({ summary, scope }: {
-  summary: ReturnType<typeof summarizeOrderPreparation>;
+  summary: Summary;
   scope: string;
 }) {
   const visibleSections = sections.filter(({ key }) => summary[key].length > 0);
   if (!visibleSections.length && !summary.unresolved) return null;
+  const purchasesByDestination = new Map<string, { name: string; rows: Summary["order"] }>();
+  for (const row of summary.order) {
+    const id = row.destination?.id ?? "unknown";
+    const group = purchasesByDestination.get(id) ?? { name: row.destination?.name ?? "Место назначения не указано", rows: [] };
+    group.rows.push(row);
+    purchasesByDestination.set(id, group);
+  }
 
   return (
     <Card className="mb-3 min-w-0 rounded-lg" role="region" aria-labelledby="order-preparation-title">
@@ -33,17 +58,16 @@ export function OrderPreparationSummary({ summary, scope }: {
                   <Icon className={`size-4 shrink-0 ${key === "order" ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`} aria-hidden="true" />
                   {title}
                 </h3>
-                <ul className="divide-y">
-                  {summary[key].map((row) => (
-                    <li key={row.key} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 py-1.5 text-sm">
-                      <div className="min-w-0 break-words [overflow-wrap:anywhere]">
-                        {row.label}
-                        {row.destination && <div className="text-xs text-muted-foreground">{row.destination}</div>}
+                {key === "order" ? (
+                  <div className="grid gap-2">
+                    {[...purchasesByDestination].map(([id, { name, rows }]) => (
+                      <div key={id} className="min-w-0">
+                        <h4 className="border-b py-1.5 text-xs font-semibold text-muted-foreground [overflow-wrap:anywhere]">{name}</h4>
+                        <MaterialRows rows={rows} />
                       </div>
-                      <span className="whitespace-nowrap font-semibold tabular-nums">{row.quantity} шт.</span>
-                    </li>
-                  ))}
-                </ul>
+                    ))}
+                  </div>
+                ) : <MaterialRows rows={summary[key]} showDestination={key === "transfer"} />}
               </section>
             ))}
           </div>
