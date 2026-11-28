@@ -86,14 +86,14 @@ function ReceivePrintDialog({ open, onOpenChange, onDone }: { open: boolean; onO
 
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!v) reset(); onOpenChange(v); }}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
+      <DialogContent className="flex w-[calc(100%_-_2rem)] max-w-2xl flex-col p-4 sm:p-6">
+        <DialogHeader className="shrink-0 pr-6 text-left">
           <DialogTitle>Приёмка принтов</DialogTitle>
           <DialogDescription>Поступление готовых принтов на склад. Введите количество только тем дизайнам, которые пришли.</DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-3">
+        <div className="min-h-0 space-y-3 overflow-y-auto p-0.5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label className="text-xs">Склад</Label>
               <WarehouseSelect value={warehouseId} onChange={setWarehouseId} filterType="own" />
@@ -106,11 +106,11 @@ function ReceivePrintDialog({ open, onOpenChange, onDone }: { open: boolean; onO
 
           <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Поиск по дизайну…" />
 
-          <div className="max-h-[50vh] overflow-y-auto -mx-2 px-2">
+          <div>
             {filtered.length === 0 ? (
               <div className="text-sm text-muted-foreground p-4 text-center">Нет принт-дизайнов. Добавь их в разделе «Дизайны».</div>
             ) : (
-              <div className="grid gap-1.5">
+              <div className="grid grid-cols-1 gap-1.5">
                 {filtered.map((d) => {
                   const v = qtyByDesign[d.id] ?? "";
                   return (
@@ -130,9 +130,10 @@ function ReceivePrintDialog({ open, onOpenChange, onDone }: { open: boolean; onO
                       <Input
                         type="number"
                         min="0"
+                        aria-label={`Количество: ${d.name}`}
                         value={v}
                         onChange={(e) => setQtyByDesign((m) => ({ ...m, [d.id]: e.target.value }))}
-                        className="h-9 w-20 text-center tabular-nums"
+                        className="h-9 w-16 shrink-0 text-center tabular-nums sm:w-20"
                         placeholder="0"
                       />
                     </div>
@@ -143,11 +144,11 @@ function ReceivePrintDialog({ open, onOpenChange, onDone }: { open: boolean; onO
           </div>
         </div>
 
-        <DialogFooter className="sm:justify-between gap-2">
+        <DialogFooter className="shrink-0 flex-col sm:items-center sm:justify-between">
           <div className="text-sm text-muted-foreground">
             {totals.units > 0 ? <>Итого: <span className="font-semibold text-foreground tabular-nums">{totals.units} шт</span> по {totals.designsCount} дизайнам</> : "Введите количества"}
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             <Button variant="outline" onClick={() => onOpenChange(false)}>Отмена</Button>
             <Button onClick={submit} disabled={busy || !canSubmit}>{busy ? "..." : "Принять"}</Button>
           </div>

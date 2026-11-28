@@ -11,6 +11,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
 import { EmptyState } from "@/components/ui/empty-state";
 import { ProductDisplay } from "@/components/product-display";
+import { OrderPreparationSummary } from "@/components/order-preparation-summary";
 import { useAdminFeature } from "@/components/admin-feature-flags";
 import {
   applyMarkingLabelDownload,
@@ -19,6 +20,7 @@ import {
 import { api } from "@/lib/api";
 import { downloadWbLabels } from "@/lib/wb/label-client";
 import { POST_SHIPMENT_STATUSES, TERMINAL_STATUSES, isActiveOrder, urgencyCompare, marketplaceName, canDownloadMarketplaceLabel, wbStatusLabel } from "@/lib/marketplace/orders";
+import { planOrderPreparation, summarizeOrderPreparation } from "@/lib/marketplace/order-preparation";
 import {
   downloadOzonPackageLabelBundle,
   downloadOzonPackageLabels,
@@ -100,14 +102,12 @@ export default function OrdersPage() {
     return m;
   }, [warehouses]);
 
-  // qty by product across all warehouses + per-warehouse breakdown
-  const stockByProduct = useMemo(() => {
-    const m = new Map<string, { total: number; byWh: Map<string, number> }>();
+  const productStock = useMemo(() => {
+    const m = new Map<string, Map<string, number>>();
     for (const row of inv) {
-      const e = m.get(row.product_id) ?? { total: 0, byWh: new Map() };
-      e.total += row.quantity;
-      e.byWh.set(row.warehouse_id, (e.byWh.get(row.warehouse_id) ?? 0) + row.quantity);
-      m.set(row.product_id, e);
+      const byWh = m.get(row.product_id) ?? new Map();
+      byWh.set(row.warehouse_id, (byWh.get(row.warehouse_id) ?? 0) + row.quantity);
+      m.set(row.product_id, byWh);
     }
     return m;
   }, [inv]);
@@ -131,23 +131,18 @@ export default function OrdersPage() {
     return m;
   }, [prints]);
 
+  const activeQueue = useMemo(() => orders.filter(isActiveOrder).sort(urgencyCompare), [orders]);
+  const preparationPlan = useMemo(() => planOrderPreparation({
+    orders: activeQueue, productStock, printStock: printByDesign, blankByKey,
+    ownWarehouse, defaultWorkshop, warehouseNameById,
+  }), [activeQueue, productStock, printByDesign, blankByKey, ownWarehouse, defaultWorkshop, warehouseNameById]);
+
   // Распределяем только полные производственные комплекты.
   // Невыполнимый заказ остаётся в очереди, но не удерживает материалы у следующего.
-  const availabilityByItem = useMemo(() => {
-    const competing = orders
-      .filter(isActiveOrder)
-      .sort(urgencyCompare);
-    return allocateOrderResources({
-      orders: competing,
-      productStock: new Map(
-        [...stockByProduct].map(([productId, stock]) => [productId, stock.byWh]),
-      ),
-      printStock: printByDesign,
-      blankByKey,
-      warehouseTypeById,
-      warehouseNameById,
-    });
-  }, [orders, stockByProduct, printByDesign, blankByKey, warehouseTypeById, warehouseNameById]);
+  const availabilityByItem = useMemo(() => allocateOrderResources({
+    orders: activeQueue, productStock, printStock: printByDesign, blankByKey,
+    warehouseTypeById, warehouseNameById,
+  }), [activeQueue, productStock, printByDesign, blankByKey, warehouseTypeById, warehouseNameById]);
 
   function orderReady(order: OzonOrder): boolean {
     if (!order.items || order.items.length === 0) return false;
@@ -374,11 +369,10 @@ export default function OrdersPage() {
   }, [orders, tab, search, marketplace]);
   const marketplaceOrders = useMemo(() => orders.filter(o => marketplace === "all" || (o.marketplace ?? "ozon") === marketplace), [orders, marketplace]);
   const activeOrders = useMemo(
-    () => marketplaceOrders
-      .filter(isActiveOrder)
-      .sort(urgencyCompare),
-    [marketplaceOrders],
+    () => marketplace === "all" ? activeQueue : activeQueue.filter((o) => (o.marketplace ?? "ozon") === marketplace),
+    [activeQueue, marketplace],
   );
+  const preparation = useMemo(() => summarizeOrderPreparation(preparationPlan, activeOrders), [preparationPlan, activeOrders]);
   const activeCount = activeOrders.length;
   const shippedCount = useMemo(
     () => marketplaceOrders.filter((o) => o.source !== "fbo" && (o.shipped_at || POST_SHIPMENT_STATUSES.has(o.status))).length,
@@ -464,6 +458,13 @@ export default function OrdersPage() {
           <Input className="pl-8" placeholder="Поиск по номеру отправления, артикулу, имени…" value={search} onChange={(e) => setSearch(e.target.value)} />
         </div>
       </div>
+
+      {!loading && tab === "active" && (
+        <OrderPreparationSummary
+          summary={preparation}
+          scope={marketplace === "all" ? "Все МП" : marketplace === "wb" ? "Wildberries" : "Ozon"}
+        />
+      )}
 
       {showBulkBar && (
         <div className="flex flex-wrap items-center justify-between gap-3 mb-3 rounded-md border bg-muted/30 px-3 py-2">

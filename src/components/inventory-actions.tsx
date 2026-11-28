@@ -17,9 +17,12 @@ import { Plus, ArrowLeftRight, ShoppingCart, Wrench, Settings, MinusCircle, Tras
 import type { Product, Inventory, ProductCategory, FabricType, Color, Size, Design, DecorationType, DesignType } from "@/lib/types";
 import { ProductDisplay } from "@/components/product-display";
 
-export function InventoryActions({ onChange }: { onChange?: () => void }) {
+export function InventoryActions({ onChange, onTransfer, transferDisabled }: {
+  onChange?: () => void;
+  onTransfer: () => void;
+  transferDisabled?: boolean;
+}) {
   const [openReceive, setOpenReceive] = useState(false);
-  const [openTransfer, setOpenTransfer] = useState(false);
   const [openSale, setOpenSale] = useState(false);
   const [openProduce, setOpenProduce] = useState(false);
 
@@ -28,7 +31,7 @@ export function InventoryActions({ onChange }: { onChange?: () => void }) {
       <Button onClick={() => setOpenReceive(true)}>
         <Plus className="h-4 w-4" /> Приёмка
       </Button>
-      <Button variant="outline" onClick={() => setOpenTransfer(true)}>
+      <Button variant="outline" onClick={onTransfer} disabled={transferDisabled}>
         <ArrowLeftRight className="h-4 w-4" /> Переместить
       </Button>
       <Button variant="outline" onClick={() => setOpenProduce(true)}>
@@ -39,7 +42,6 @@ export function InventoryActions({ onChange }: { onChange?: () => void }) {
       </Button>
 
       <ReceiveDialog open={openReceive} onOpenChange={setOpenReceive} onDone={onChange} />
-      <TransferDialog open={openTransfer} onOpenChange={setOpenTransfer} onDone={onChange} />
       <ProduceDialog open={openProduce} onOpenChange={setOpenProduce} onDone={onChange} />
       <SaleDialog open={openSale} onOpenChange={setOpenSale} onDone={onChange} />
     </div>
@@ -335,66 +337,6 @@ function BulkRowEditor({
         </div>
       </div>
     </div>
-  );
-}
-
-function TransferDialog({ open, onOpenChange, onDone }: { open: boolean; onOpenChange: (v: boolean) => void; onDone?: () => void }) {
-  const [product, setProduct] = useState<Product | null>(null);
-  const [fromId, setFromId] = useState("");
-  const [toId, setToId] = useState("");
-  const [qty, setQty] = useState("1");
-  const [notes, setNotes] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  async function submit() {
-    if (!product || !fromId || !toId || +qty <= 0) return toast.error("Заполните все поля");
-    if (fromId === toId) return toast.error("Склады должны различаться");
-    setBusy(true);
-    try {
-      await api.transfer({ productId: product.id, fromWarehouseId: fromId, toWarehouseId: toId, quantity: +qty, notes });
-      toast.success(`Перемещено ${qty} шт`);
-      setProduct(null); setQty("1"); setNotes("");
-      onOpenChange(false);
-      onDone?.();
-    } catch (e) {
-      toast.error(errorMessage(e));
-    } finally { setBusy(false); }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Перемещение между складами</DialogTitle>
-          <DialogDescription>Например, отправка в цех или возврат из цеха</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <ProductPicker onChange={setProduct} />
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label>Откуда</Label>
-              <WarehouseSelect value={fromId} onChange={setFromId} />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Куда</Label>
-              <WarehouseSelect value={toId} onChange={setToId} />
-            </div>
-          </div>
-          <div className="space-y-1.5">
-            <Label>Количество</Label>
-            <Input type="number" min="1" value={qty} onChange={(e) => setQty(e.target.value)} />
-          </div>
-          <div className="space-y-1.5">
-            <Label>Комментарий</Label>
-            <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} />
-          </div>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>Отмена</Button>
-          <Button onClick={submit} disabled={busy}>{busy ? "..." : "Переместить"}</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   );
 }
 

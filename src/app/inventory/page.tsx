@@ -11,11 +11,12 @@ import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { ProductDisplay } from "@/components/product-display";
 import { InventoryActions, AdjustInline } from "@/components/inventory-actions";
+import { InventoryTransferDialog } from "@/components/inventory-transfer-dialog";
 import { PrintInventoryActions, AdjustPrintInline } from "@/components/print-inventory-actions";
 import { InventoryDashboard } from "@/components/inventory-dashboard";
 import { api } from "@/lib/api";
 import type { Inventory, InventoryMatrix, PrintInventory, Size, Warehouse } from "@/lib/types";
-import { Warehouse as WarehouseIcon, Search, Image as ImageIcon, LayoutGrid } from "lucide-react";
+import { Warehouse as WarehouseIcon, Search, Image as ImageIcon, LayoutGrid, ArrowLeftRight } from "lucide-react";
 import { formatDate, errorMessage } from "@/lib/utils";
 import { toast } from "sonner";
 
@@ -23,6 +24,8 @@ type Mode = "dashboard" | "products" | "prints";
 
 export default function InventoryPage() {
   const [mode, setMode] = useState<Mode>("dashboard");
+  const [productWarehouse, setProductWarehouse] = useState("all");
+  const [transfer, setTransfer] = useState<{ fromWarehouseId?: string; productId?: string } | null>(null);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [inv, setInv] = useState<Inventory[]>([]);
   const [prints, setPrints] = useState<PrintInventory[]>([]);
@@ -96,6 +99,10 @@ export default function InventoryPage() {
     });
   }, [prints, search]);
 
+  function transferRow(item: Inventory) {
+    setTransfer({ fromWarehouseId: item.warehouse_id, productId: item.product_id });
+  }
+
   return (
     <div>
       <PageHeader
@@ -105,12 +112,26 @@ export default function InventoryPage() {
           : mode === "products"
           ? "Все позиции с положительным остатком. Быстрые действия — приёмка, перемещение, продажа, производство"
           : "Запас готовых принтов на складе. При производстве с типом «принт» система автоматически списывает 1 принт на изделие."}
-        action={mode === "dashboard" ? (
-          <div className="flex gap-2">
-            <InventoryActions onChange={reload} />
-          </div>
-        ) : mode === "products" ? <InventoryActions onChange={reload} /> : <PrintInventoryActions onChange={reload} />}
+        action={mode === "prints" ? <PrintInventoryActions onChange={reload} /> : (
+          <InventoryActions
+            onChange={reload}
+            onTransfer={() => setTransfer({
+              fromWarehouseId: mode === "products" && productWarehouse !== "all" ? productWarehouse : undefined,
+            })}
+            transferDisabled={loading}
+          />
+        )}
       />
+
+      {transfer && (
+        <InventoryTransferDialog
+          warehouses={warehouses}
+          inventory={inv}
+          initial={transfer}
+          onClose={() => setTransfer(null)}
+          onDone={reload}
+        />
+      )}
 
       <Tabs value={mode} onValueChange={(v) => setMode(v as Mode)} className="mb-4">
         <TabsList>
@@ -150,7 +171,7 @@ export default function InventoryPage() {
       {mode === "dashboard" ? (
         <InventoryDashboard matrix={matrix} prints={prints} warehouses={warehouses} sizes={sizes} loading={loading} matrixLoading={matrixLoading} />
       ) : mode === "products" ? (
-        <Tabs defaultValue="all">
+        <Tabs value={productWarehouse} onValueChange={setProductWarehouse}>
           <TabsList>
             <TabsTrigger value="all">Все склады</TabsTrigger>
             {warehouses.map((w) => (
@@ -164,12 +185,12 @@ export default function InventoryPage() {
           </TabsList>
 
           <TabsContent value="all">
-            <InvTable items={filtered} loading={loading} onChange={reload} showWarehouse />
+            <InvTable items={filtered} loading={loading} onChange={reload} onTransfer={transferRow} showWarehouse />
           </TabsContent>
 
           {warehouses.map((w) => (
             <TabsContent key={w.id} value={w.id}>
-              <InvTable items={filtered.filter((i) => i.warehouse_id === w.id)} loading={loading} onChange={reload} />
+              <InvTable items={filtered.filter((i) => i.warehouse_id === w.id)} loading={loading} onChange={reload} onTransfer={transferRow} />
             </TabsContent>
           ))}
         </Tabs>
@@ -202,7 +223,13 @@ export default function InventoryPage() {
   );
 }
 
-function InvTable({ items, loading, onChange, showWarehouse }: { items: Inventory[]; loading: boolean; onChange: () => void; showWarehouse?: boolean }) {
+function InvTable({ items, loading, onChange, onTransfer, showWarehouse }: {
+  items: Inventory[];
+  loading: boolean;
+  onChange: () => void;
+  onTransfer: (item: Inventory) => void;
+  showWarehouse?: boolean;
+}) {
   if (loading) {
     return (
       <Card className="mt-4"><CardContent className="p-10 text-center text-muted-foreground">Загрузка…</CardContent></Card>
@@ -248,8 +275,21 @@ function InvTable({ items, loading, onChange, showWarehouse }: { items: Inventor
                 )}
                 <TableCell className="text-right font-semibold tabular-nums">{i.quantity} шт</TableCell>
                 <TableCell className="hidden md:table-cell text-muted-foreground text-xs">{formatDate(i.updated_at)}</TableCell>
-                <TableCell className="text-right">
-                  <AdjustInline item={i} onDone={onChange} />
+                <TableCell>
+                  <div className="flex justify-end gap-1">
+                    {i.product && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        aria-label="Переместить товар"
+                        title="Переместить товар"
+                        onClick={() => onTransfer(i)}
+                      >
+                        <ArrowLeftRight />
+                      </Button>
+                    )}
+                    <AdjustInline item={i} onDone={onChange} />
+                  </div>
                 </TableCell>
               </TableRow>
             ))}

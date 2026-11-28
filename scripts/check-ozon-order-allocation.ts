@@ -3,7 +3,8 @@ import {
   allocateOrderResources,
   productBlankKey,
 } from "@/lib/ozon/order-resource-allocation";
-import type { OzonOrder, OzonOrderItem, Product } from "@/lib/types";
+import { planOrderPreparation, summarizeOrderPreparation } from "@/lib/marketplace/order-preparation";
+import type { OzonOrder, OzonOrderItem, Product, Warehouse } from "@/lib/types";
 
 const ownWarehouse = "own";
 const workshopWarehouse = "workshop";
@@ -16,7 +17,95 @@ function run() {
   partialKitDoesNotReserveMaterials();
   multiItemOrderRollsBackEveryResource();
   earlierExecutableOrderKeepsPriority();
-  console.log("Ozon order resource allocation checks passed.");
+  preparationSharesStockAcrossMarketplaces();
+  preparationKeepsCompleteKitsFirst();
+  preparationSplitsWorkshopShortagesAndProtectsJobsInProgress();
+  preparationAccountsForFinishedAndUnknownItems();
+  console.log("Marketplace resource allocation and preparation checks passed.");
+}
+
+function preparationSharesStockAcrossMarketplaces() {
+  const shirt = product("finished", "blank", "gojo", "xl");
+  const ozon = order("ozon", [item("ozon-shirt", shirt, 2)]);
+  const wb = { ...order("wb", [item("wb-shirt", shirt, 2)]), marketplace: "wb" as const };
+  const orders = [ozon, wb];
+  const plan = preparation(orders, { blank: { own: 3 } }, { gojo: 3 });
+  const full = summarizeOrderPreparation(plan, orders);
+  assert.deepEqual(full.prepare.map((row) => row.quantity), [3, 3]);
+  assert.deepEqual(full.order.map((row) => row.quantity), [1, 1]);
+  assert.deepEqual(full.transfer, []);
+  assert.deepEqual(summarizeOrderPreparation(plan, [ozon]).order, []);
+  const wbOnly = summarizeOrderPreparation(plan, [wb]);
+  assert.deepEqual(wbOnly.prepare.map((row) => row.quantity), [1, 1]);
+  assert.deepEqual(wbOnly.order.map((row) => row.quantity), [1, 1]);
+}
+
+function preparationKeepsCompleteKitsFirst() {
+  const noBlank = product("small", "blank-s", "shared-print", "s");
+  const hasBlank = product("large", "blank-l", "shared-print", "l");
+  const first = order("first", [item("small-shirt", noBlank)]);
+  const later = order("later", [item("large-shirt", hasBlank)]);
+  const plan = preparation([first, later], { "blank-l": { own: 1, workshop: 5 }, "blank-s": { workshop: 2 } }, { "shared-print": 1 });
+  assert.deepEqual(summarizeOrderPreparation(plan, [first]).prepare, []);
+  assert.equal(summarizeOrderPreparation(plan, [first]).order.length, 2);
+  assert.equal(summarizeOrderPreparation(plan, [later]).prepare.length, 2);
+  assert.deepEqual(summarizeOrderPreparation(plan, [later]).order, []);
+}
+
+function preparationSplitsWorkshopShortagesAndProtectsJobsInProgress() {
+  const shirt = product("embroidered", "blank", "itachi", "m");
+  shirt.decoration_type = { ...shirt.decoration_type!, made_at: "workshop" };
+  const later = order("new", [item("new-shirt", shirt, 4)]);
+  const inProgress: OzonOrder = {
+    ...order("in-progress", [item("in-progress-shirt", shirt, 2)]),
+    workshop_order_id: "job",
+    workshop_order: {
+      id: "job", order_number: "job", workshop_id: workshopWarehouse,
+      status: "sent", notes: null, created_at: "", sent_at: "", completed_at: null, received_at: null,
+    },
+  };
+  const available = summarizeOrderPreparation(preparation([later], { blank: { workshop: 4 } }), [later]);
+  assert.deepEqual(available, { prepare: [], transfer: [], order: [], unresolved: 0 });
+
+  const plan = preparation([later, inProgress], { blank: { workshop: 3, own: 2 } });
+  const summary = summarizeOrderPreparation(plan, [later, inProgress]);
+  assert.deepEqual(summary.prepare, []);
+  assert.deepEqual(summary.transfer.map(({ quantity, destination }) => [quantity, destination]), [[2, "Цех"]]);
+  assert.deepEqual(summary.order.map((row) => row.quantity), [1]);
+  assert.deepEqual(summarizeOrderPreparation(plan, [inProgress]).transfer, []);
+  assert.deepEqual(summarizeOrderPreparation(plan, [inProgress]).order, []);
+}
+
+function preparationAccountsForFinishedAndUnknownItems() {
+  const shirt = product("finished", "blank", "design", "m");
+  const unknown = { ...item("no-sku", shirt), product: null, product_id: null };
+  const active = order("active", [item("shirt", shirt, 2), unknown]);
+  const plan = preparation([active], { finished: { own: 1 }, blank: { own: 1 } });
+  const summary = summarizeOrderPreparation(plan, [active]);
+  assert.deepEqual(summary.prepare.map((row) => row.quantity), [1]);
+  assert.deepEqual(summary.order.map((row) => row.quantity), [1]);
+  assert.match(summary.order[0].label, /Принт/);
+  assert.equal(summary.unresolved, 1);
+}
+
+function preparation(orders: OzonOrder[], stock: Record<string, Record<string, number>>, prints: Record<string, number> = {}) {
+  const blankByKey = new Map<string, Product>();
+  for (const current of orders) {
+    for (const { product: p } of current.items ?? []) {
+      if (p) blankByKey.set(productBlankKey(p.category_id, p.fabric_id, p.color_id, p.size_id), blankProduct(p.fabric_id, p));
+    }
+  }
+  const warehouse = (id: string, name: string, type: Warehouse["type"]): Warehouse => ({
+    id, name, type, address: null, contact: null, notes: null, created_at: "",
+  });
+  return planOrderPreparation({
+    orders, blankByKey,
+    productStock: new Map(Object.entries(stock).map(([id, rows]) => [id, new Map(Object.entries(rows))])),
+    printStock: new Map(Object.entries(prints).map(([id, quantity]) => [id, new Map([[ownWarehouse, quantity]])])),
+    ownWarehouse: warehouse(ownWarehouse, "Мой склад", "own"),
+    defaultWorkshop: warehouse(workshopWarehouse, "Цех", "workshop"),
+    warehouseNameById: new Map([[ownWarehouse, "Мой склад"], [workshopWarehouse, "Цех"]]),
+  });
 }
 
 function productionQueueSkipsSizesWithoutBlanks() {
